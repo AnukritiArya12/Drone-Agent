@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Environments
+.venv/
+venv/
+.env
+
+# Local Data & Media
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.mp4
+*.jpg
+*.png
+
+# IDE
+.vscode/
+.idea/
