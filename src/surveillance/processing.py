@@ -40,6 +40,8 @@ class ActivityProcessor:
             with db_transaction(self.conn):
                 classification = self.classifier.classify_event(event)
             results.append(
-                ProcessedEvent(event, classification, self.alerts.process_classification(event, classification))
+                ProcessedEvent(
+                    event, classification, self.alerts.process_classification(event, classification)
+                )
             )
         return results

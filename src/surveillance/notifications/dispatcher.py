@@ -80,7 +80,9 @@ class NotificationDispatcher:
         return [NotificationPreference(user_id=user.id, channel=NotificationChannelType.IN_APP)]
 
     @staticmethod
-    def _wants(pref: NotificationPreference, priority: AlertPriority, trigger: NotificationTrigger) -> bool:
+    def _wants(
+        pref: NotificationPreference, priority: AlertPriority, trigger: NotificationTrigger
+    ) -> bool:
         if trigger == NotificationTrigger.ESCALATED and pref.notify_on_escalation:
             return True
         return priority.rank >= pref.min_priority.rank

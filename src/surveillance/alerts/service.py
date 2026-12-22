@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
+from surveillance.alerts.policy import AlertPolicy
 from surveillance.analytics.anomaly import AnomalyClassifier
 from surveillance.config import get_settings
 from surveillance.core.audit import AuditRecord
@@ -23,7 +24,6 @@ from surveillance.db.repositories.property_repo import PropertyRepository
 from surveillance.db.session import db_transaction
 from surveillance.notifications.channels import channels_from_settings
 from surveillance.notifications.dispatcher import NotificationDispatcher
-from surveillance.alerts.policy import AlertPolicy
 from surveillance.schemas.alerts import (
     Alert,
     AlertEvent,
@@ -231,7 +231,9 @@ class AlertService:
             )
         return alert
 
-    def escalate(self, actor: TokenPayload, property_id: UUID, alert_id: UUID, reason: str) -> Alert:
+    def escalate(
+        self, actor: TokenPayload, property_id: UUID, alert_id: UUID, reason: str
+    ) -> Alert:
         alert = self._get_for_action(actor, property_id, alert_id, ESCALATE_ROLES)
         self._require_active(alert)
         if not reason.strip():
@@ -258,7 +260,9 @@ class AlertService:
     ) -> AlertOutcome:
         if existing is None:
             with db_transaction(self.conn):
-                self._save_history_audit(candidate, "created", SYSTEM_ACTOR, SYSTEM_ACTOR, details, new=True)
+                self._save_history_audit(
+                    candidate, "created", SYSTEM_ACTOR, SYSTEM_ACTOR, details, new=True
+                )
             notes = self._notify(candidate, NotificationTrigger.CREATED)
             return AlertOutcome(AlertAction.CREATED, candidate, "New alert created.", notes)
 
@@ -266,7 +270,9 @@ class AlertService:
         alert.occurrence_count += 1
         alert.last_seen_at = max(ensure_utc(alert.last_seen_at), ensure_utc(candidate.last_seen_at))
         alert.updated_at = datetime.now(UTC)
-        merged = alert.evidence_refs + [r for r in candidate.evidence_refs if r not in alert.evidence_refs]
+        merged = alert.evidence_refs + [
+            r for r in candidate.evidence_refs if r not in alert.evidence_refs
+        ]
         alert.evidence_refs = merged[-self.policy.max_evidence_refs :]
 
         if candidate.priority.rank > alert.priority.rank:
@@ -284,7 +290,9 @@ class AlertService:
             reason = "Same ongoing situation without material change; notification suppressed."
 
         with db_transaction(self.conn):
-            self._save_history_audit(alert, action.value, SYSTEM_ACTOR, SYSTEM_ACTOR, {**details, "reason": reason})
+            self._save_history_audit(
+                alert, action.value, SYSTEM_ACTOR, SYSTEM_ACTOR, {**details, "reason": reason}
+            )
         notes = self._notify(alert, trigger) if trigger else []
         return AlertOutcome(action, alert, reason, notes)
 
@@ -293,8 +301,16 @@ class AlertService:
         if not keep_priority:
             alert.priority = candidate.priority
             alert.recommended_action = candidate.recommended_action
-        for name in ("classification", "classification_id", "activity_event_id", "confidence",
-                     "title", "description", "reason", "telemetry_snapshot"):  # fmt: skip
+        for name in (
+            "classification",
+            "classification_id",
+            "activity_event_id",
+            "confidence",
+            "title",
+            "description",
+            "reason",
+            "telemetry_snapshot",
+        ):
             setattr(alert, name, getattr(candidate, name))
 
     def _escalate(
@@ -306,9 +322,12 @@ class AlertService:
         alert.updated_at = alert.escalated_at
         with db_transaction(self.conn):
             self._save_history_audit(
-                alert, "escalated", actor_name, actor_id,
+                alert,
+                "escalated",
+                actor_name,
+                actor_id,
                 {"reason": reason, "level": alert.escalation_level},
-            )  # fmt: skip
+            )
         self._notify(alert, NotificationTrigger.ESCALATED)
         return alert
 

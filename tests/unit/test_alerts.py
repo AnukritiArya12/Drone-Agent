@@ -69,37 +69,53 @@ class World:
         self.conn = init_db(get_connection("sqlite:///:memory:"))
         props, users = PropertyRepository(self.conn), UserRepository(self.conn)
         with db_transaction(self.conn):
-            self.prop = props.create_property(Property(name="Depot", boundary=_box(77.0, 28.0, 0.004)))
-            other = props.create_property(Property(name="Elsewhere", boundary=_box(70.0, 20.0, 0.01)))
+            self.prop = props.create_property(
+                Property(name="Depot", boundary=_box(77.0, 28.0, 0.004))
+            )
+            other = props.create_property(
+                Property(name="Elsewhere", boundary=_box(70.0, 20.0, 0.01))
+            )
             self.vault = props.add_zone(
                 MonitoringZone(
-                    property_id=self.prop.id, name="Vault", zone_type=ZoneType.RESTRICTED,
-                    polygon=_box(77.001, 28.001, 0.0008), rules_config={"quiet_hours": [22, 5]},
+                    property_id=self.prop.id,
+                    name="Vault",
+                    zone_type=ZoneType.RESTRICTED,
+                    polygon=_box(77.001, 28.001, 0.0008),
+                    rules_config={"quiet_hours": [22, 5]},
                 )
-            )  # fmt: skip
+            )
             self.parking = props.add_zone(
                 MonitoringZone(
-                    property_id=self.prop.id, name="Parking", zone_type=ZoneType.PARKING,
+                    property_id=self.prop.id,
+                    name="Parking",
+                    zone_type=ZoneType.PARKING,
                     polygon=_box(77.002, 28.002, 0.0008),
                 )
-            )  # fmt: skip
-            self.operator_acct = users.create_user("operator", "pw-op-123", Role.OPERATOR, [self.prop.id])
-            self.reviewer_acct = users.create_user("reviewer", "pw-rv-123", Role.REVIEWER, [self.prop.id])
+            )
+            self.operator_acct = users.create_user(
+                "operator", "pw-op-123", Role.OPERATOR, [self.prop.id]
+            )
+            self.reviewer_acct = users.create_user(
+                "reviewer", "pw-rv-123", Role.REVIEWER, [self.prop.id]
+            )
             users.create_user("viewer", "pw-vw-123", Role.VIEWER, [self.prop.id])
             users.create_user("stranger", "pw-st-123", Role.OPERATOR, [other.id])
             NotificationRepository(self.conn).replace_preferences(
                 self.operator_acct.id,
                 [
                     NotificationPreference(
-                        user_id=self.operator_acct.id, channel=NotificationChannelType.WEBHOOK,
-                        target="https://hooks.example.test/ops", min_priority=AlertPriority.MEDIUM,
+                        user_id=self.operator_acct.id,
+                        channel=NotificationChannelType.WEBHOOK,
+                        target="https://hooks.example.test/ops",
+                        min_priority=AlertPriority.MEDIUM,
                     ),
                     NotificationPreference(
-                        user_id=self.operator_acct.id, channel=NotificationChannelType.IN_APP,
+                        user_id=self.operator_acct.id,
+                        channel=NotificationChannelType.IN_APP,
                         min_priority=AlertPriority.HIGH,
                     ),
                 ],
-            )  # fmt: skip
+            )
         self.opener = FakeOpener()
         dispatcher = NotificationDispatcher(
             self.conn,
@@ -116,9 +132,12 @@ class World:
 
     def actor(self, role: Role, name: str) -> TokenPayload:
         return TokenPayload(
-            sub=str(uuid4()), username=name, role=role,
-            property_ids=[str(self.prop.id)], exp=4_102_444_800,
-        )  # fmt: skip
+            sub=str(uuid4()),
+            username=name,
+            role=role,
+            property_ids=[str(self.prop.id)],
+            exp=4_102_444_800,
+        )
 
     def observe(
         self,
@@ -133,13 +152,19 @@ class World:
         with db_transaction(self.conn):
             event = EventRepository(self.conn).add_activity_event(
                 ActivityEvent(
-                    property_id=self.prop.id, zone_id=zone.id, mission_id=mission_id,
-                    track_id=f"trk-{uuid4().hex[:4]}", object_class=object_class,
-                    activity_type=activity, start_time=start,
-                    end_time=start + timedelta(seconds=duration), duration_sec=duration,
-                    confidence=confidence, evidence_media_ids=[uuid4()],
+                    property_id=self.prop.id,
+                    zone_id=zone.id,
+                    mission_id=mission_id,
+                    track_id=f"trk-{uuid4().hex[:4]}",
+                    object_class=object_class,
+                    activity_type=activity,
+                    start_time=start,
+                    end_time=start + timedelta(seconds=duration),
+                    duration_sec=duration,
+                    confidence=confidence,
+                    evidence_media_ids=[uuid4()],
                 )
-            )  # fmt: skip
+            )
         return self.processor.process_events([event])[0]
 
     def notifications(self, alert_id: UUID) -> list[Any]:
@@ -161,7 +186,10 @@ def test_alert_payload_and_notification_routing() -> None:
     outcome = result.alert
     assert outcome.action == AlertAction.CREATED
     alert = outcome.alert
-    assert alert.priority == AlertPriority.MEDIUM and alert.classification == ClassificationLabel.SUSPICIOUS
+    assert (
+        alert.priority == AlertPriority.MEDIUM
+        and alert.classification == ClassificationLabel.SUSPICIOUS
+    )
     assert alert.zone_id == w.vault.id and alert.activity_event_id == result.event.id
     assert alert.evidence_refs == [str(m) for m in result.event.evidence_media_ids]
     assert "quiet hours" in alert.reason and alert.recommended_action
@@ -192,7 +220,9 @@ def test_duplicates_are_suppressed_until_severity_or_evidence_changes() -> None:
     assert len(w.notifications(first.id)) == sent_before  # no new notifications
 
     w.alerts.acknowledge(w.reviewer, w.prop.id, first.id)
-    upgrade = w.observe(w.vault, NIGHT + timedelta(minutes=10), ActivityType.LOITERING, duration=300)
+    upgrade = w.observe(
+        w.vault, NIGHT + timedelta(minutes=10), ActivityType.LOITERING, duration=300
+    )
     assert upgrade.classification.classification == ClassificationLabel.DANGEROUS
     assert upgrade.alert.action == AlertAction.UPGRADED
     upgraded = upgrade.alert.alert
@@ -225,7 +255,11 @@ def test_review_actions_enforce_roles_and_states() -> None:
     )
     assert closed.status == AlertStatus.SUPPRESSED and closed.resolved_by == "reviewer"
     cls = EventRepository(w.conn).get_classification_for_event(alert.activity_event_id)  # type: ignore[arg-type]
-    assert cls is not None and cls.human_verified and cls.human_override_label == ClassificationLabel.NORMAL
+    assert (
+        cls is not None
+        and cls.human_verified
+        and cls.human_override_label == ClassificationLabel.NORMAL
+    )
     with pytest.raises(AlertError, match="already closed"):
         w.alerts.resolve(w.reviewer, w.prop.id, alert.id, "again")
 
@@ -233,7 +267,9 @@ def test_review_actions_enforce_roles_and_states() -> None:
 def test_unacknowledged_alerts_escalate_on_schedule() -> None:
     w = World()
     high = w.observe(w.vault, NIGHT, ActivityType.LOITERING, duration=300).alert.alert
-    acked = w.observe(w.vault, NIGHT + timedelta(hours=3), ActivityType.LOITERING, duration=300).alert.alert
+    acked = w.observe(
+        w.vault, NIGHT + timedelta(hours=3), ActivityType.LOITERING, duration=300
+    ).alert.alert
     w.alerts.acknowledge(w.reviewer, w.prop.id, acked.id)
     low = w.observe(w.vault, DAY).alert.alert  # UNUSUAL -> LOW, never auto-escalates
     assert low.priority == AlertPriority.LOW
@@ -243,7 +279,9 @@ def test_unacknowledged_alerts_escalate_on_schedule() -> None:
     first = w.alerts.run_auto_escalation(created + timedelta(minutes=6))
     assert [a.id for a in first] == [high.id] and first[0].escalation_level == 1
     # The operator's in-app preference is HIGH-only, but escalations reach them regardless.
-    escalation_notes = [n for n in w.notifications(high.id) if n.trigger == NotificationTrigger.ESCALATED]
+    escalation_notes = [
+        n for n in w.notifications(high.id) if n.trigger == NotificationTrigger.ESCALATED
+    ]
     assert {n.user_id for n in escalation_notes} >= {w.operator_acct.id, w.reviewer_acct.id}
 
     assert w.alerts.run_auto_escalation(created + timedelta(minutes=8)) == []  # waits again
@@ -260,11 +298,14 @@ def test_failed_channel_is_recorded_and_bad_targets_rejected() -> None:
     with db_transaction(w.conn):
         NotificationRepository(w.conn).replace_preferences(
             w.reviewer_acct.id,
-            [NotificationPreference(
-                user_id=w.reviewer_acct.id, channel=NotificationChannelType.WEBHOOK,
-                target="https://fail.example.test/hook",
-            )],
-        )  # fmt: skip
+            [
+                NotificationPreference(
+                    user_id=w.reviewer_acct.id,
+                    channel=NotificationChannelType.WEBHOOK,
+                    target="https://fail.example.test/hook",
+                )
+            ],
+        )
     outcome = w.observe(w.vault, NIGHT).alert
     statuses = {(n.user_id, n.status) for n in outcome.notifications}
     assert (w.reviewer_acct.id, "failed") in statuses
@@ -276,7 +317,9 @@ def test_failed_channel_is_recorded_and_bad_targets_rejected() -> None:
         WebhookChannel().validate_target("http://insecure.example.test")
     with pytest.raises(ValueError):
         w.alerts.dispatcher.validate_preference(
-            NotificationPreference(user_id=w.reviewer_acct.id, channel=NotificationChannelType.EMAIL, target="x@y.z")
+            NotificationPreference(
+                user_id=w.reviewer_acct.id, channel=NotificationChannelType.EMAIL, target="x@y.z"
+            )
         )  # email channel not configured in this test
 
 
@@ -289,7 +332,9 @@ def test_drone_safety_actions_raise_alerts_with_telemetry() -> None:
     missions = PatrolMissionService(
         w.conn, limits=FlightLimits(), on_safety_event=w.alerts.raise_drone_safety_alert
     )
-    adapter = SimulatedDroneAdapter(drone, start_time=NIGHT, scheduled_faults={15.0: {"gps_fix": False}})
+    adapter = SimulatedDroneAdapter(
+        drone, start_time=NIGHT, scheduled_faults={15.0: {"gps_fix": False}}
+    )
     missions.sync_telemetry(w.prop.id, adapter)
     planned = missions.plan_mission(w.operator, w.prop.id, drone.id)
     missions.approve_mission(w.operator, w.prop.id, planned.mission.id)

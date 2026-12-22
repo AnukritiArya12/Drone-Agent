@@ -189,7 +189,8 @@ class AlertRepository:
         until: datetime | None = None,
         limit: int = 200,
     ) -> list[Alert]:
-        """Alerts for a property, newest first."""
+        """Alerts for a property, newest first. ``since``/``until`` bound ``created_at``
+        as a half-open range ``[since, until)``."""
         sql = "SELECT * FROM alerts WHERE property_id = ?"
         params: list[str | int] = [str(property_id)]
         if priority:
@@ -208,14 +209,42 @@ class AlertRepository:
             sql += " AND created_at >= ?"
             params.append(utc_iso(since))
         if until:
-            sql += " AND created_at <= ?"
+            sql += " AND created_at < ?"
             params.append(utc_iso(until))
         sql += " ORDER BY created_at DESC LIMIT ?"
         params.append(int(limit))
         rows = self.conn.execute(sql, tuple(params)).fetchall()
         return [self._to_alert(r) for r in rows]
 
-    def list_escalation_candidates(self, priority: AlertPriority, older_than: datetime) -> list[Alert]:
+    def count_alerts(
+        self,
+        property_id: UUID | str,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[tuple[AlertPriority, AlertStatus, AlertSource, int]]:
+        """Exact alert counts per (priority, current status, source), created in [since, until)."""
+        sql = "SELECT priority, status, source, COUNT(*) AS n FROM alerts WHERE property_id = ?"
+        params: list[str] = [str(property_id)]
+        if since:
+            sql += " AND created_at >= ?"
+            params.append(utc_iso(since))
+        if until:
+            sql += " AND created_at < ?"
+            params.append(utc_iso(until))
+        sql += " GROUP BY priority, status, source"
+        return [
+            (
+                AlertPriority(r["priority"]),
+                AlertStatus(r["status"]),
+                AlertSource(r["source"]),
+                r["n"],
+            )
+            for r in self.conn.execute(sql, tuple(params)).fetchall()
+        ]
+
+    def list_escalation_candidates(
+        self, priority: AlertPriority, older_than: datetime
+    ) -> list[Alert]:
         """Unacknowledged alerts of a priority whose last escalation step is older than a time."""
         rows = self.conn.execute(
             """
@@ -285,7 +314,8 @@ class AlertRepository:
 
     def list_events(self, property_id: UUID | str, alert_id: UUID | str) -> list[AlertEvent]:
         rows = self.conn.execute(
-            "SELECT * FROM alert_events WHERE alert_id = ? AND property_id = ? ORDER BY time, rowid",
+            "SELECT * FROM alert_events WHERE alert_id = ? AND property_id = ? "
+            "ORDER BY time, rowid",
             (str(alert_id), str(property_id)),
         ).fetchall()
         return [
@@ -335,9 +365,7 @@ class NotificationRepository:
         self, user_id: UUID | str, prefs: list[NotificationPreference]
     ) -> list[NotificationPreference]:
         """Replace all of a user's preferences (the caller wraps this in a transaction)."""
-        self.conn.execute(
-            "DELETE FROM notification_preferences WHERE user_id = ?", (str(user_id),)
-        )
+        self.conn.execute("DELETE FROM notification_preferences WHERE user_id = ?", (str(user_id),))
         for p in prefs:
             self.conn.execute(
                 """

@@ -1,41 +1,73 @@
 ---
 name: alert-triage-escalation
-description: Exhaustive start-to-end manual for alert prioritization (HIGH, MEDIUM, LOW), duplicate alert suppression via dedup_key, evidence and telemetry packaging, notification routing, acknowledgement, resolution, and human escalation workflows.
+description: Use when asked which alerts need attention, why an alert has its priority, whether repeat sightings were merged or suppressed, an alert's history or escalation state, or what a human should do next. Alerts are created, de-duplicated, notified and escalated by deterministic code; the agent reads, explains and recommends.
 ---
 
-# Alert Management, Triage & Escalation Manual
+# Alert Triage and Escalation
 
-## 1. Purpose & Scope
-This skill teaches `alert_management_agent` **how** to evaluate classified anomalies and operational safety faults, suppress duplicate notifications, assign priority levels, and manage the full alert lifecycle from creation to resolution.
+## 1. Your Role
+You are `alert_management_agent`. You help humans decide what to look at first and what to
+do, using `list_alerts` and the rules below.
 
-## 2. Priority Level Definitions
-- **`HIGH`:** Credible immediate threats (`DANGEROUS` classification) or critical drone operational failures (connectivity loss, GPS loss, critical flight-controller fault).
-- **`MEDIUM`:** Significant unusual or `SUSPICIOUS` activities requiring timely operator review.
-- **`LOW`:** Minor `UNUSUAL` deviations, informational events, or non-critical sensor warnings.
+## 2. Who Does What
+Alerts are created, de-duplicated, notified, and auto-escalated by the deterministic
+`AlertService` (Phase 7), not by agents. Agents **read** alerts with `list_alerts` and help
+humans triage them. Acknowledging, resolving, suppressing, and escalating are human actions
+taken in the dashboard or API; agents may only recommend them, and must use
+`request_human_approval` before recommending any external escalation.
 
-## 3. Start-to-End Alert Processing Workflow
+## 3. Priority Policy (configurable `AlertPolicy`)
+- **`HIGH`:** `DANGEROUS` classification, or a drone forced to `land_immediately` by safety rules
+  or needing recovery (it landed by itself or never confirmed reaching its dock).
+- **`MEDIUM`:** `SUSPICIOUS` classification, or a safety return-to-home.
+- **`LOW`:** `UNUSUAL` classification, or `UNKNOWN` activity in a `restricted` zone (review item).
+- `NORMAL` and other `UNKNOWN` activity never raise alerts. `UNKNOWN` never means suspicious.
 
-### Step 1: Evaluate Trigger & Deduplication (`dedup_key`)
-1. Construct a deterministic `dedup_key` for the event: `{zone_id}:{track_id}:{activity_type}` (or `{drone_id}:{warning_code}` for operational faults).
-2. Call `list_alerts(property_id)` (or `AlertRepository.find_active_by_dedup_key`) to check for an active alert (`status` in `open`, `acknowledged`, `escalated`) with the same `dedup_key`.
-3. **Duplicate Suppression Rule:**
-   - If an active alert already exists with the same `dedup_key` AND its priority/classification has NOT escalated AND no materially new evidence arrived: **suppress** duplicate notification (do not spam operators).
-   - If priority escalated (e.g., `UNUSUAL` $\rightarrow$ `SUSPICIOUS` or `DANGEROUS`) or material new evidence arrived: create/update the alert and notify.
+## 4. Duplicate Suppression (how to read an alert)
+- Activity alerts are grouped per situation: `dedup_key = activity:{zone_id}:{object_class}`.
+  Observations within `dedup_window_minutes` (default 30) of the alert's last sighting merge
+  into it. This groups by situation, not identity: never claim two sightings are the same
+  person or vehicle.
+- A merged sighting increments `occurrence_count`, adds evidence, and updates `last_seen_at`
+  **without** notifying anyone, unless severity rises (`upgraded`; an acknowledged alert
+  re-opens) or confidence rises by at least `material_confidence_delta` (`evidence_updated`).
+- Drone safety alerts use `drone:{drone_id}:{mission_id}:{action}`.
 
-### Step 2: Assemble Mandatory Alert Payload
-Every alert MUST include all of these fields:
-- `id` (`alert_id`), `property_id`, `zone_id`, `classification_id`, `created_at`
-- `classification`, `priority` (`HIGH` | `MEDIUM` | `LOW`), `confidence`
-- `title` and `description` (clear, factual summary)
-- `reason` (exact rule hits / baseline Z-score / fault trigger)
-- `evidence_refs` (list of `media_asset_id`s / keyframe URIs)
-- `telemetry_snapshot` (drone GPS, altitude, battery %, connectivity at event time)
-- `recommended_action` (concrete human review step, e.g., *"Inspect keyframe kf_000012.jpg and verify whether vehicle is an authorized vendor."*)
+## 5. Alert Payload
+Every alert carries: `id`, `property_id`, `zone_id` (activity) or `drone_id`/`mission_id`
+(drone safety), `created_at`, `last_seen_at`, `classification`, `priority`, `confidence`,
+`title`, `description`, `reason` (the exact rule hits), `evidence_refs` (media asset ids),
+`telemetry_snapshot` (flight-controller sample nearest the event, when a drone was flying),
+`recommended_action`, `status`, `occurrence_count`, `escalation_level`.
 
-### Step 3: Notification & Lifecycle Transitions
-- **Status Lifecycle:** `open` $\rightarrow$ `acknowledged` (records `acknowledged_by`) $\rightarrow$ `escalated` (if unresolved or high-risk) $\rightarrow$ `resolved` (records `resolved_at`), or `suppressed`.
-- **High-Risk Human Verification:** Before escalating a `HIGH` alert to external security/emergency channels, call `request_human_approval(action_summary, property_id, reason)`.
+## 6. Lifecycle
+`open` -> `acknowledged` -> `resolved` | `suppressed` (false positive, optionally correcting the
+classification). Unacknowledged `HIGH` alerts escalate after 5 minutes and `MEDIUM` after 30,
+repeating up to `max_escalation_level`; `LOW` never auto-escalates. Escalations notify users
+who opted into escalations even if the priority is below their usual threshold.
 
-## 4. Edge Cases
-- **No active alerts:** Return `"No matching alerts found"` clearly—never fabricate sample alerts.
-- **`UNKNOWN` classification:** Do not automatically raise a `HIGH` alert for `UNKNOWN`; at most raise a `LOW` informational review item if the zone is `restricted`.
+## 7. Procedure
+1. Active alerts: `list_alerts(property_id, active_only=true)` (open, acknowledged and
+   escalated). Narrow with `priority`, `zone_id`, or `period` / `on` / `start_iso`+`end_iso` (when
+   the alert was created; resolve periods with `resolve_time_range`). If `truncated` is true,
+   say the list is partial.
+2. Order by `priority` (HIGH first), then `escalation_level`, then oldest `created_at`.
+3. For each alert: `title` (it includes the zone name), `priority`, `status`, local time,
+   `reason`, `occurrence_count`, `confidence`, `evidence_refs`, `recommended_action`. For drone
+   alerts (`source` = `drone_safety`), also `drone_id`, `mission_id` and the
+   `telemetry_snapshot` battery and position.
+4. Recommend the next human action: acknowledge, resolve with a note, mark as a false positive
+   (optionally correcting the label), or escalate. A person does this in the dashboard.
+5. "Why is this alert here / what happened to it?": `get_alert_details(property_id, alert_id)`
+   returns the full history (created, merged sightings, upgrades, evidence updates,
+   acknowledgements, escalations, resolution with notes and who did it) and notification
+   delivery counts. Quote the history in time order.
+6. If the user wants a HIGH alert escalated outside the system (security company, police), call
+   `request_human_approval` with the `alert_id` and reason. Approval records consent; it does
+   not contact anyone.
+
+## 8. Answering Questions About Alerts
+- Summarise by priority first, then by zone; quote `reason` and `recommended_action` verbatim.
+- Mention `occurrence_count` when it is greater than 1 ("seen 3 times since 22:10").
+- **No active alerts:** say "No matching alerts found". Never fabricate sample alerts.
+- Never reveal alerts, evidence, or telemetry from properties the caller cannot access.

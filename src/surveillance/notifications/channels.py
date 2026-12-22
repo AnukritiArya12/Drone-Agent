@@ -48,8 +48,8 @@ class NotificationChannel(ABC):
     def send(self, message: NotificationMessage, target: str | None) -> None:
         """Deliver the message or raise ``ChannelError``."""
 
-    def validate_target(self, target: str | None) -> None:
-        """Raise ValueError if ``target`` is not acceptable for this channel."""
+    def validate_target(self, target: str | None) -> None:  # noqa: B027 - optional hook
+        """Raise ValueError if ``target`` is not acceptable. Default: any target is fine."""
 
 
 class InAppChannel(NotificationChannel):
@@ -151,7 +151,9 @@ class EmailChannel(NotificationChannel):
             raise ChannelError(f"Email delivery failed: {exc}") from exc
 
 
-def channels_from_settings(settings: Settings) -> dict[NotificationChannelType, NotificationChannel]:
+def channels_from_settings(
+    settings: Settings,
+) -> dict[NotificationChannelType, NotificationChannel]:
     """Build the channels enabled by configuration. Email needs SMTP_HOST and SMTP_FROM."""
     channels: dict[NotificationChannelType, NotificationChannel] = {
         NotificationChannelType.IN_APP: InAppChannel(),

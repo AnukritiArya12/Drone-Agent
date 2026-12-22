@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -18,6 +19,38 @@ from surveillance.schemas.vision import (
     MediaAsset,
     MediaType,
 )
+
+# The newest classification of each event (events may be re-classified).
+_LATEST_CLASSIFICATION_JOIN = """
+LEFT JOIN activity_classifications c ON c.id = (
+    SELECT c2.id FROM activity_classifications c2
+    WHERE c2.activity_event_id = e.id
+    ORDER BY c2.created_at DESC, c2.rowid DESC
+    LIMIT 1
+)
+"""
+
+
+def _effective_label(override: str | None, model: str | None) -> ClassificationLabel | None:
+    value = override or model
+    return ClassificationLabel(value) if value else None
+
+
+@dataclass(frozen=True)
+class EventFact:
+    """One activity event reduced to the fields reports aggregate over."""
+
+    id: UUID
+    zone_id: UUID
+    object_class: str
+    activity_type: ActivityType
+    start_time: datetime
+    duration_sec: float
+    confidence: float
+    evidence_media_ids: list[UUID]
+    model_label: ClassificationLabel | None
+    label: ClassificationLabel | None  # effective: human override wins
+    human_verified: bool
 
 
 class EventRepository:
@@ -82,7 +115,9 @@ class EventRepository:
         ).fetchone()
         return self._to_media(row) if row else None
 
-    def get_activity_event(self, property_id: UUID | str, event_id: UUID | str) -> ActivityEvent | None:
+    def get_activity_event(
+        self, property_id: UUID | str, event_id: UUID | str
+    ) -> ActivityEvent | None:
         row = self.conn.execute(
             "SELECT * FROM activity_events WHERE id = ? AND property_id = ?",
             (str(event_id), str(property_id)),
@@ -172,29 +207,100 @@ class EventRepository:
         end_time: datetime | None = None,
         object_class: str | None = None,
         limit: int | None = None,
+        activity_type: ActivityType | None = None,
+        label: ClassificationLabel | None = None,
     ) -> list[ActivityEvent]:
-        """Return events that *started* within [start_time, end_time], oldest first."""
-        sql = "SELECT * FROM activity_events WHERE property_id = ?"
-        params: list[str | int] = [str(property_id)]
-        if zone_id:
-            sql += " AND zone_id = ?"
-            params.append(str(zone_id))
-        if start_time:
-            sql += " AND start_time >= ?"
-            params.append(utc_iso(start_time))
-        if end_time:
-            sql += " AND start_time <= ?"
-            params.append(utc_iso(end_time))
-        if object_class:
-            sql += " AND object_class = ?"
-            params.append(object_class)
-        sql += " ORDER BY start_time"
+        """Events that *started* in ``[start_time, end_time)``, oldest first.
+
+        The end is exclusive so consecutive periods (yesterday, today) never share an event.
+        ``label`` filters on the effective label: a human override wins over the model label.
+        """
+        where, params = self._event_filters(
+            property_id, zone_id, start_time, end_time, object_class, activity_type, label
+        )
+        sql = f"SELECT e.* FROM activity_events e {_LATEST_CLASSIFICATION_JOIN} WHERE {where}"
+        sql += " ORDER BY e.start_time, e.id"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
-
         rows = self.conn.execute(sql, tuple(params)).fetchall()
         return [self._to_event(r) for r in rows]
+
+    def list_event_facts(
+        self,
+        property_id: UUID | str,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        zone_id: UUID | str | None = None,
+        object_class: str | None = None,
+        activity_type: ActivityType | None = None,
+        label: ClassificationLabel | None = None,
+    ) -> list[EventFact]:
+        """Compact, uncapped rows for exact aggregation (counts, dwell statistics)."""
+        where, params = self._event_filters(
+            property_id, zone_id, start_time, end_time, object_class, activity_type, label
+        )
+        rows = self.conn.execute(
+            f"""
+            SELECT e.id, e.zone_id, e.object_class, e.activity_type, e.start_time,
+                   e.duration_sec, e.confidence, e.evidence_media_ids,
+                   c.classification, c.human_override_label, c.human_verified
+            FROM activity_events e {_LATEST_CLASSIFICATION_JOIN}
+            WHERE {where}
+            ORDER BY e.start_time, e.id
+            """,
+            tuple(params),
+        ).fetchall()
+        return [
+            EventFact(
+                id=UUID(r["id"]),
+                zone_id=UUID(r["zone_id"]),
+                object_class=r["object_class"],
+                activity_type=ActivityType(r["activity_type"]),
+                start_time=datetime.fromisoformat(r["start_time"]),
+                duration_sec=float(r["duration_sec"]),
+                confidence=float(r["confidence"]),
+                evidence_media_ids=[UUID(m) for m in json.loads(r["evidence_media_ids"])],
+                model_label=ClassificationLabel(r["classification"])
+                if r["classification"]
+                else None,
+                label=_effective_label(r["human_override_label"], r["classification"]),
+                human_verified=bool(r["human_verified"]),
+            )
+            for r in rows
+        ]
+
+    @staticmethod
+    def _event_filters(
+        property_id: UUID | str,
+        zone_id: UUID | str | None,
+        start_time: datetime | None,
+        end_time: datetime | None,
+        object_class: str | None,
+        activity_type: ActivityType | None,
+        label: ClassificationLabel | None,
+    ) -> tuple[str, list[str | int]]:
+        clauses = ["e.property_id = ?"]
+        params: list[str | int] = [str(property_id)]
+        if zone_id:
+            clauses.append("e.zone_id = ?")
+            params.append(str(zone_id))
+        if start_time:
+            clauses.append("e.start_time >= ?")
+            params.append(utc_iso(start_time))
+        if end_time:
+            clauses.append("e.start_time < ?")
+            params.append(utc_iso(end_time))
+        if object_class:
+            clauses.append("e.object_class = ?")
+            params.append(object_class)
+        if activity_type:
+            clauses.append("e.activity_type = ?")
+            params.append(activity_type.value)
+        if label:
+            clauses.append("COALESCE(c.human_override_label, c.classification) = ?")
+            params.append(label.value)
+        return " AND ".join(clauses), params
 
     @staticmethod
     def _to_event(r: sqlite3.Row) -> ActivityEvent:

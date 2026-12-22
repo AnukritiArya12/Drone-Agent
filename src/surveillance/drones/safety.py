@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from surveillance.core.geometry import haversine_m
+from surveillance.core.geometry import haversine_m, segment_leaves_polygon
 from surveillance.core.timeutil import ensure_utc
 from surveillance.drones.limits import FlightLimits
 from surveillance.drones.planner import estimate_route
@@ -137,6 +137,24 @@ class SafetyValidator:
         outside = [i for i, w in enumerate(remaining) if not prop.boundary.contains(w.lat, w.lon)]
         if outside:
             violations.append(f"{len(outside)} waypoint(s) lie outside the property geofence.")
+        elif prop.boundary.contains(drone.home_lat, drone.home_lon):
+            ring = prop.boundary.outer_ring()
+            home = (drone.home_lon, drone.home_lat)
+            points = [(w.lon, w.lat) for w in remaining]
+            path = [home, *points, home]
+            legs = sum(
+                segment_leaves_polygon(a, b, ring)
+                for a, b in zip(path, path[1:], strict=False)
+                if a != b
+            )
+            if legs:
+                violations.append(f"{legs} flight leg(s) cross outside the property geofence.")
+            returns = sum(segment_leaves_polygon(p, home, ring) for p in points if p != home)
+            if returns:
+                warnings.append(
+                    f"A direct return home from {returns} waypoint(s) would cross outside the "
+                    "property geofence."
+                )
 
         if drone.status not in self._PREFLIGHT_READY:
             violations.append(
@@ -177,8 +195,13 @@ class SafetyValidator:
         speed_mps: float,
         boundary: GeoPolygon | None = None,
         now: datetime | None = None,
+        silent_sec: float = 0.0,
     ) -> EnduranceAssessment:
-        """Evaluate one telemetry sample. Rules are checked in strict priority order."""
+        """Evaluate one telemetry sample. Rules are checked in strict priority order.
+
+        ``silent_sec``: how long the supervisor of a live flight has waited without a new
+        sample. Beyond ``STALE_TELEMETRY_SEC`` the link counts as lost and the drone returns.
+        """
         caps = drone.capabilities
         home = (drone.home_lat, drone.home_lon)
         pos = (sample.lat, sample.lon)
@@ -212,6 +235,8 @@ class SafetyValidator:
             )
         else:
             reasons = self._rth_reasons(sample, drone, boundary, continue_for, remaining_waypoints)
+            if silent_sec > self.STALE_TELEMETRY_SEC:
+                reasons.append(f"No new telemetry for {silent_sec:.0f}s: link treated as lost.")
             action = FlightAction.RETURN_TO_HOME if reasons else FlightAction.CONTINUE
 
         return EnduranceAssessment(

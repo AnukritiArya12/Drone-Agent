@@ -41,5 +41,5 @@ def discover_skills(skills_root: Path | str) -> dict[str, SkillMetadata]:
 
 
 def load_skill_body(skill_path: Path | str) -> str:
-    """Load the markdown instructions of a SKILL.md file."""
-    return Path(skill_path).read_text(encoding="utf-8")
+    """Load the markdown instructions of a SKILL.md file, without its frontmatter."""
+    return _FRONTMATTER_RE.sub("", Path(skill_path).read_text(encoding="utf-8"), count=1).strip()

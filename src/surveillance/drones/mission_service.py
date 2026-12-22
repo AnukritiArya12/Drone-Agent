@@ -25,6 +25,7 @@ from uuid import UUID
 
 from surveillance.config import get_settings
 from surveillance.core.audit import AuditRecord
+from surveillance.core.geometry import haversine_m
 from surveillance.core.security import Role, TokenPayload, authorize_property_access
 from surveillance.core.timeutil import ensure_utc
 from surveillance.db.repositories.audit_repo import AuditRepository
@@ -308,51 +309,91 @@ class PatrolMissionService:
             self._audit(SYSTEM_ACTOR, "mission.start", mission, {"simulated": adapter.is_simulated})
 
         limit = max_ticks or self._default_tick_limit(preflight, tick_sec)
+        phase = adapter.phase
         stop_reason: str | None = None
-        for _ in range(limit):
-            adapter.wait(tick_sec)
-            sample = adapter.read_telemetry()
-            samples += 1
-            mission.completed_waypoints = adapter.waypoints_reached
-            phase = adapter.phase
+        last_action: str | None = None
+        silent_sec = 0.0  # flight time since the last new telemetry sample
+        overtime = False
+        ticks = 0
+        while phase in (FlightPhase.PATROLLING, FlightPhase.RETURNING):
+            if ticks >= limit:
+                if overtime:
+                    break  # commanded home but never arrived; handled as recovery below
+                overtime = True
+                limit += self._return_tick_limit(sample, drone, mission.speed_mps, tick_sec)
+            ticks += 1
+
+            fresh: TelemetrySample | None = None
+            try:
+                adapter.wait(tick_sec)
+                fresh = adapter.read_telemetry()
+                mission.completed_waypoints = adapter.waypoints_reached
+                phase = adapter.phase
+            except Exception:  # a failing link must not end supervision of an airborne drone
+                logger.exception("Drone %s: telemetry read failed", drone.callsign)
+            if fresh is not None and ensure_utc(fresh.time) > ensure_utc(sample.time):
+                sample = fresh
+                samples += 1
+                silent_sec = 0.0
+            else:
+                fresh = None
+                silent_sec += tick_sec
 
             event: dict[str, Any] | None = None
             if phase in (FlightPhase.PATROLLING, FlightPhase.RETURNING):
                 assessment = self.validator.assess(
-                    sample, drone, mission.remaining_waypoints, mission.speed_mps, prop.boundary
+                    sample,
+                    drone,
+                    mission.remaining_waypoints,
+                    mission.speed_mps,
+                    prop.boundary,
+                    silent_sec=silent_sec,
                 )
+                if (
+                    overtime
+                    and phase == FlightPhase.PATROLLING
+                    and assessment.action == FlightAction.CONTINUE
+                ):
+                    assessment.action = FlightAction.RETURN_TO_HOME
+                    assessment.reasons = ["Supervision time limit reached."]
                 event = self._apply_safety_action(adapter, phase, assessment, sample)
                 if event:
-                    events.append(event)
-                    stop_reason = stop_reason or "; ".join(assessment.reasons)
+                    # A command the drone did not follow is repeated every tick, reported once.
+                    if event["action"] == last_action:
+                        event = None
+                    else:
+                        last_action = event["action"]
+                        events.append(event)
+                        stop_reason = stop_reason or "; ".join(assessment.reasons)
+                    try:
+                        phase = adapter.phase
+                    except Exception:
+                        logger.exception("Drone %s: phase read failed", drone.callsign)
 
-            with db_transaction(self.conn):
-                self.drones.record_telemetry(sample)
-                self.drones.save_mission_state(mission)
-                if adapter.phase == FlightPhase.RETURNING:
-                    self.drones.update_drone_status(drone.id, DroneStatus.RETURNING)
-                if event:
-                    self._audit(SYSTEM_ACTOR, f"mission.safety.{event['action']}", mission, event)
+            try:
+                with db_transaction(self.conn):
+                    if fresh is not None:
+                        self.drones.record_telemetry(fresh)
+                    self.drones.save_mission_state(mission)
+                    if phase == FlightPhase.RETURNING:
+                        self.drones.update_drone_status(drone.id, DroneStatus.RETURNING)
+                    if event:
+                        self._audit(
+                            SYSTEM_ACTOR, f"mission.safety.{event['action']}", mission, event
+                        )
+            except sqlite3.Error:  # e.g. locked database: keep flying it safely, retry next tick
+                logger.exception("Mission %s: could not store progress", mission.id)
             if event:
                 self._emit_safety_event(mission, drone, event, sample)
 
-            if adapter.phase in (FlightPhase.DOCKED, FlightPhase.LANDED_AWAY):
-                break
-        else:
-            adapter.return_to_home()
-            stop_reason = (
-                stop_reason or f"Supervision limit of {limit} ticks reached; RTH commanded."
-            )
-            events.append(
-                {
-                    "time": sample.time.isoformat(),
-                    "action": "return_to_home",
-                    "reasons": [stop_reason],
-                }
-            )
-
-        self._finish(mission, drone, adapter, sample, stop_reason, events)
-        return MissionRunResult(mission, adapter.phase, adapter.is_simulated, samples, events)
+        lost = self._recovery_event(phase, last_action, sample)
+        if lost:
+            events.append(lost)
+            stop_reason = "; ".join([*([stop_reason] if stop_reason else []), *lost["reasons"]])
+        self._finish(mission, drone, adapter.is_simulated, phase, sample, stop_reason, events)
+        if lost:
+            self._emit_safety_event(mission, drone, lost, sample)
+        return MissionRunResult(mission, phase, adapter.is_simulated, samples, events)
 
     # ------------------------------------------------------------------ status
 
@@ -473,11 +514,15 @@ class PatrolMissionService:
     ) -> dict[str, Any] | None:
         """Send RTH/land commands required by the deterministic rules. Returns the event."""
         if assessment.action == FlightAction.LAND_IMMEDIATELY:
-            adapter.land()
+            command = adapter.land
         elif assessment.action == FlightAction.RETURN_TO_HOME and phase == FlightPhase.PATROLLING:
-            adapter.return_to_home()
+            command = adapter.return_to_home
         else:
             return None
+        try:
+            command()
+        except Exception:  # retried on the next tick, because the phase does not change
+            logger.exception("Command for safety action %s failed", assessment.action)
         logger.warning("Safety action %s: %s", assessment.action, "; ".join(assessment.reasons))
         return {
             "time": sample.time.isoformat(),
@@ -488,17 +533,38 @@ class PatrolMissionService:
             "lon": sample.lon,
         }
 
+    @staticmethod
+    def _recovery_event(
+        phase: FlightPhase, last_action: str | None, sample: TelemetrySample
+    ) -> dict[str, Any] | None:
+        """The flight ended off the dock without a landing command: people must go and look."""
+        if phase == FlightPhase.LANDED_AWAY and last_action != FlightAction.LAND_IMMEDIATELY:
+            reason = f"Drone landed by itself away from the dock ({sample.battery_pct:.1f}% left)."
+        elif phase in (FlightPhase.PATROLLING, FlightPhase.RETURNING):
+            reason = "Drone did not confirm reaching its dock; its last known position is recorded."
+        else:
+            return None
+        return {
+            "time": sample.time.isoformat(),
+            "action": "recovery_needed",
+            "reasons": [reason],
+            "battery_pct": sample.battery_pct,
+            "lat": sample.lat,
+            "lon": sample.lon,
+        }
+
     def _finish(
         self,
         mission: PatrolMission,
         drone: Drone,
-        adapter: DroneAdapter,
+        simulated: bool,
+        phase: FlightPhase,
         sample: TelemetrySample,
         stop_reason: str | None,
         events: list[dict[str, Any]],
     ) -> None:
         all_done = mission.completed_waypoints >= len(mission.waypoints)
-        if adapter.phase == FlightPhase.LANDED_AWAY:
+        if phase == FlightPhase.LANDED_AWAY:
             mission.status = MissionStatus.INTERRUPTED
             mission.interruption_reason = f"Emergency landing away from dock: {stop_reason}"
             drone_status = DroneStatus.ERROR
@@ -509,12 +575,12 @@ class PatrolMissionService:
             mission.status = MissionStatus.INTERRUPTED
             mission.interruption_reason = stop_reason or "Mission ended before all waypoints."
             drone_status = (
-                DroneStatus.CHARGING if adapter.phase == FlightPhase.DOCKED else DroneStatus.ERROR
+                DroneStatus.CHARGING if phase == FlightPhase.DOCKED else DroneStatus.ERROR
             )
         mission.ended_at = sample.time
         mission.plan_summary["execution"] = {
-            "simulated": adapter.is_simulated,
-            "final_phase": adapter.phase.value,
+            "simulated": simulated,
+            "final_phase": phase.value,
             "waypoints_reached": mission.completed_waypoints,
             "waypoints_total": len(mission.waypoints),
             "final_battery_pct": sample.battery_pct,
@@ -529,6 +595,14 @@ class PatrolMissionService:
     def _default_tick_limit(preflight: SafetyReport, tick_sec: float) -> int:
         # Three times the planned duration plus ten minutes is ample for any normal flight.
         return math.ceil((preflight.estimated_duration_sec * 3 + 600) / tick_sec)
+
+    @staticmethod
+    def _return_tick_limit(
+        sample: TelemetrySample, drone: Drone, speed_mps: float, tick_sec: float
+    ) -> int:
+        """Twice the direct flight home plus two minutes."""
+        home_sec = haversine_m(sample.lat, sample.lon, drone.home_lat, drone.home_lon) / speed_mps
+        return math.ceil((home_sec * 2 + 120) / tick_sec)
 
     def _audit(
         self,

@@ -233,10 +233,18 @@ class DroneRepository:
         status: MissionStatus | None = None,
         drone_id: UUID | str | None = None,
         limit: int = 50,
+        created_since: datetime | None = None,
+        created_until: datetime | None = None,
     ) -> list[PatrolMission]:
-        """List missions for a property, newest first."""
+        """List missions for a property, newest first (``created_at`` in ``[since, until)``)."""
         sql = "SELECT * FROM patrol_missions WHERE property_id = ?"
         params: list[str | int] = [str(property_id)]
+        if created_since:
+            sql += " AND created_at >= ?"
+            params.append(utc_iso(created_since))
+        if created_until:
+            sql += " AND created_at < ?"
+            params.append(utc_iso(created_until))
         if status:
             sql += " AND status = ?"
             params.append(status.value)
@@ -325,7 +333,7 @@ class DroneRepository:
         return self._to_telemetry(row) if row else None
 
     def list_mission_telemetry(
-        self, mission_id: UUID | str, limit: int = 3600
+        self, mission_id: UUID | str, limit: int | None = 3600
     ) -> list[TelemetrySample]:
         """Telemetry samples recorded during a mission, oldest first."""
         rows = self.conn.execute(
@@ -335,6 +343,6 @@ class DroneRepository:
             ORDER BY time, id
             LIMIT ?
             """,
-            (str(mission_id), int(limit)),
+            (str(mission_id), -1 if limit is None else int(limit)),
         ).fetchall()
         return [self._to_telemetry(r) for r in rows]

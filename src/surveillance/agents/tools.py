@@ -17,6 +17,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, TypeVar
 from uuid import UUID
@@ -24,16 +25,20 @@ from uuid import UUID
 from langchain_core.tools import BaseTool, tool
 
 from surveillance.core.security import AuthError, Role, TokenPayload, authorize_property_access
-from surveillance.core.timeutil import parse_iso_utc
+from surveillance.core.timeranges import TimeRange, TimeRangeResolver
 from surveillance.db.repositories import (
     AlertRepository,
     DroneRepository,
     EventRepository,
+    NotificationRepository,
     PropertyRepository,
 )
 from surveillance.drones.mission_service import MissionError, PatrolMissionService
+from surveillance.reporting import ActivityAnalytics, Dimension, ReportService, summarize_flight
+from surveillance.reporting.ranges import parse_period, range_for, resolver_for
 from surveillance.schemas.alerts import AlertPriority, AlertStatus
 from surveillance.schemas.drone import MissionStatus, TriggerType
+from surveillance.schemas.vision import ActivityType, ClassificationLabel
 from surveillance.storage.vector_store import BaseVectorStore
 
 E = TypeVar("E", bound=Enum)
@@ -69,8 +74,14 @@ class SurveillanceToolkit:
         vector_store: BaseVectorStore | None = None,
         mission_service: PatrolMissionService | None = None,
         max_results: int = DEFAULT_MAX_RESULTS,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
+        """``clock`` returns the current time (injectable for tests)."""
         self.actor = actor
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.analytics = ActivityAnalytics(conn)
+        self.reports = ReportService(conn)
+        self.notifications = NotificationRepository(conn)
         self.props = PropertyRepository(conn)
         self.drones = DroneRepository(conn)
         self.events = EventRepository(conn)
@@ -122,26 +133,37 @@ class SurveillanceToolkit:
         start_iso: str | None = None,
         end_iso: str | None = None,
         limit: int = DEFAULT_MAX_RESULTS,
+        activity_type: str | None = None,
+        label: str | None = None,
+        period: str | None = None,
+        on: str | None = None,
     ) -> dict[str, Any]:
         pid = self._authorize(property_id)
         cap = self._cap(limit)
+        start, end, rng = self._bounds(pid, period, on, start_iso, end_iso)
         events = self.events.query_activity_events(
             property_id=pid,
             zone_id=parse_uuid(zone_id, "zone_id") if zone_id else None,
-            start_time=parse_iso_utc(start_iso) if start_iso else None,
-            end_time=parse_iso_utc(end_iso) if end_iso else None,
+            start_time=start,
+            end_time=end,
             object_class=object_class,
             limit=cap + 1,
+            activity_type=parse_enum(ActivityType, activity_type) if activity_type else None,
+            label=parse_enum(ClassificationLabel, label) if label else None,
         )
         truncated = len(events) > cap
         events = events[:cap]
+        result: dict[str, Any] = {"range": rng.to_dict(self.clock()) if rng else None}
         if not events:
-            return {"events": [], "message": "No matching records available."}
+            return {**result, "events": [], "message": "No matching records available."}
+        names = self.analytics.zone_names(pid)
         classifications = self.events.get_latest_classifications([e.id for e in events])
         return {
+            **result,
             "events": [
                 {
                     "event": e.model_dump(mode="json"),
+                    "zone_name": names.get(e.zone_id),
                     "classification": (
                         classifications[e.id].model_dump(mode="json")
                         if e.id in classifications
@@ -151,7 +173,12 @@ class SurveillanceToolkit:
                 for e in events
             ],
             "truncated": truncated,
-            "message": f"Showing first {cap} events; narrow the time range." if truncated else None,
+            "message": (
+                f"Showing the first {cap} events only. Use summarize_activity for exact "
+                "totals, or narrow the range."
+                if truncated
+                else None
+            ),
         }
 
     def semantic_search(
@@ -174,19 +201,49 @@ class SurveillanceToolkit:
         priority: str | None = None,
         status: str | None = None,
         limit: int = DEFAULT_MAX_RESULTS,
+        zone_id: str | None = None,
+        active_only: bool = False,
+        period: str | None = None,
+        on: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
     ) -> dict[str, Any]:
         pid = self._authorize(property_id)
+        cap = self._cap(limit)
+        start, end, rng = self._bounds(pid, period, on, start_iso, end_iso)
         alerts = self.alerts.list_alerts(
             property_id=pid,
             priority=parse_enum(AlertPriority, priority) if priority else None,
             status=parse_enum(AlertStatus, status) if status else None,
+            zone_id=parse_uuid(zone_id, "zone_id") if zone_id else None,
+            active_only=active_only,
+            since=start,
+            until=end,
+            limit=cap + 1,
         )
+        result: dict[str, Any] = {"range": rng.to_dict(self.clock()) if rng else None}
         if not alerts:
-            return {"alerts": [], "message": "No matching alerts found."}
-        cap = self._cap(limit)
+            return {**result, "alerts": [], "message": "No matching alerts found."}
         return {
+            **result,
             "alerts": [a.model_dump(mode="json") for a in alerts[:cap]],
             "truncated": len(alerts) > cap,
+        }
+
+    def alert_details(self, property_id: str, alert_id: str) -> dict[str, Any]:
+        pid = self._authorize(property_id)
+        aid = parse_uuid(alert_id, "alert_id")
+        alert = self.alerts.get_alert(pid, aid)
+        if alert is None:
+            return {"error": f"Alert {alert_id} not found for this property."}
+        deliveries = self.notifications.list_for_alert(aid)
+        return {
+            "alert": alert.model_dump(mode="json"),
+            "history": [e.model_dump(mode="json") for e in self.alerts.list_events(pid, aid)],
+            "notifications": {
+                "sent": sum(1 for n in deliveries if n.status == "sent"),
+                "failed": sum(1 for n in deliveries if n.status == "failed"),
+            },
         }
 
     def patrol_missions(
@@ -243,6 +300,93 @@ class SurveillanceToolkit:
             ),
         }
 
+    def time_range(
+        self,
+        property_id: str,
+        period: str,
+        on: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        pid = self._authorize(property_id)
+        resolver = self._resolver(pid)
+        now = self.clock()
+        rng = resolver.resolve(parse_period(period), now, on, start, end)
+        return {
+            "now_local": resolver.now_local(now).isoformat(timespec="seconds"),
+            "range": rng.to_dict(now),
+            "previous_range": resolver.previous(rng).to_dict(now),
+        }
+
+    def activity_summary(
+        self,
+        property_id: str,
+        group_by: list[str] | None = None,
+        period: str | None = None,
+        on: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        zone_id: str | None = None,
+        object_class: str | None = None,
+        activity_type: str | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        pid = self._authorize(property_id)
+        rng = self._require_range(pid, period, on, start_iso, end_iso)
+        dims = [parse_enum(Dimension, d) for d in (group_by or ["zone"])]
+        summary = self.analytics.summarize(
+            pid,
+            rng,
+            dims,
+            zone_id=parse_uuid(zone_id, "zone_id") if zone_id else None,
+            object_class=object_class,
+            activity_type=parse_enum(ActivityType, activity_type) if activity_type else None,
+            label=parse_enum(ClassificationLabel, label) if label else None,
+        )
+        return {"range": rng.to_dict(self.clock()), **summary}
+
+    def mission_flight(self, property_id: str, mission_id: str) -> dict[str, Any]:
+        pid = self._authorize(property_id)
+        mission = self.drones.get_mission(pid, parse_uuid(mission_id, "mission_id"))
+        if mission is None:
+            return {"error": f"Mission {mission_id} not found for this property."}
+        samples = self.drones.list_mission_telemetry(mission.id, limit=None)
+        return summarize_flight(mission, samples)
+
+    def property_report(
+        self,
+        property_id: str,
+        period: str | None = None,
+        on: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+    ) -> dict[str, Any]:
+        pid = self._authorize(property_id)
+        rng = self._require_range(pid, period, on, start_iso, end_iso)
+        return self.reports.build_report(pid, rng, self.clock())
+
+    def period_comparison(
+        self,
+        property_id: str,
+        period: str | None = None,
+        on: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        compare_period: str | None = None,
+        compare_on: str | None = None,
+        compare_start_iso: str | None = None,
+        compare_end_iso: str | None = None,
+    ) -> dict[str, Any]:
+        pid = self._authorize(property_id)
+        current = self._require_range(pid, period, on, start_iso, end_iso)
+        if compare_period or compare_on or compare_start_iso or compare_end_iso:
+            previous = self._require_range(
+                pid, compare_period, compare_on, compare_start_iso, compare_end_iso
+            )
+        else:
+            previous = self._resolver(pid).previous(current)
+        return self.reports.compare(pid, current, previous, self.clock())
+
     def approval_request(
         self, action_summary: str, property_id: str, reason: str
     ) -> dict[str, Any]:
@@ -266,6 +410,25 @@ class SurveillanceToolkit:
             return call(self.authorized_properties)
 
         @tool
+        def resolve_time_range(
+            property_id: str,
+            period: str,
+            on: str | None = None,
+            start: str | None = None,
+            end: str | None = None,
+        ) -> str:
+            """Current local time and the exact range for a period, in the property timezone.
+
+            period: today | yesterday | this_week | last_week | this_month | last_month |
+            last_24h | last_7d | last_30d | date (needs on=YYYY-MM-DD) | custom (needs start
+            and end: dates, end date inclusive, or local date-times like 2026-12-17T22:00).
+            Returns now_local, range (start/end with local and UTC times; end is exclusive)
+            and previous_range (the period before it, for comparisons). Always use this
+            instead of calculating dates yourself.
+            """
+            return call(self.time_range, property_id, period, on, start, end)
+
+        @tool
         def list_properties_and_zones(property_id: str) -> str:
             """Get a property's configuration, monitoring zones, and registered drones."""
             return call(self.property_config, property_id)
@@ -277,26 +440,82 @@ class SurveillanceToolkit:
             The assessment answers: how long the drone can continue (continue_for_sec),
             whether battery is sufficient (battery_sufficient, deficit_sec), when it must
             return home (rth_due_at), and whether another drone is needed
-            (needs_additional_drone, standby_drone_ids).
+            (needs_additional_drone, standby_drone_ids). This is the current state only;
+            use get_mission_flight_summary for past flights.
             """
             return call(self.drone_status, property_id, drone_id)
+
+        @tool
+        def get_mission_flight_summary(property_id: str, mission_id: str) -> str:
+            """Recorded flight-controller data for one mission: battery at start, lowest and
+            end, flight duration, distance, GPS/link/camera problems, warnings, end position,
+            and a downsampled track. Use for questions about past patrols."""
+            return call(self.mission_flight, property_id, mission_id)
 
         @tool
         def query_activity_events(
             property_id: str,
             zone_id: str | None = None,
             object_class: str | None = None,
+            activity_type: str | None = None,
+            label: str | None = None,
+            period: str | None = None,
+            on: str | None = None,
             start_iso: str | None = None,
             end_iso: str | None = None,
             limit: int = DEFAULT_MAX_RESULTS,
         ) -> str:
-            """Query stored activity events (with latest classification) for a property.
+            """Individual activity events (with zone name and latest classification).
 
-            Times are ISO-8601; without an offset they are treated as UTC.
-            Events are matched by start time. Results are capped; narrow the range if truncated.
+            Time: give period/on (as in resolve_time_range) or start_iso/end_iso (without a
+            UTC offset they are property local time; end is exclusive). Filters:
+            activity_type transit | stationary | loitering; label NORMAL | UNUSUAL |
+            SUSPICIOUS | UNKNOWN | DANGEROUS (effective label: human corrections win).
+            At most 50 events are returned; for counts and totals use summarize_activity.
             """
             return call(
-                self.activity_events, property_id, zone_id, object_class, start_iso, end_iso, limit
+                self.activity_events,
+                property_id,
+                zone_id,
+                object_class,
+                start_iso,
+                end_iso,
+                limit,
+                activity_type,
+                label,
+                period,
+                on,
+            )
+
+        @tool
+        def summarize_activity(
+            property_id: str,
+            group_by: list[str] | None = None,
+            period: str | None = None,
+            on: str | None = None,
+            start_iso: str | None = None,
+            end_iso: str | None = None,
+            zone_id: str | None = None,
+            object_class: str | None = None,
+            activity_type: str | None = None,
+            label: str | None = None,
+        ) -> str:
+            """Exact event counts and dwell statistics over every matching event (never
+            truncated). group_by: one to three of zone | object_class | activity_type |
+            label | local_hour | local_date (default zone). A time range is required:
+            period/on or start_iso and end_iso. Filters as in query_activity_events."""
+            return call(
+                self.activity_summary,
+                property_id,
+                group_by,
+                period,
+                on,
+                start_iso,
+                end_iso,
+                zone_id,
+                object_class,
+                activity_type,
+                label,
             )
 
         @tool
@@ -314,14 +533,39 @@ class SurveillanceToolkit:
             property_id: str,
             priority: str | None = None,
             status: str | None = None,
+            zone_id: str | None = None,
+            active_only: bool = False,
+            period: str | None = None,
+            on: str | None = None,
+            start_iso: str | None = None,
+            end_iso: str | None = None,
             limit: int = DEFAULT_MAX_RESULTS,
         ) -> str:
             """List alerts for a property, newest first.
 
             priority: HIGH | MEDIUM | LOW. status: open | acknowledged | escalated |
-            resolved | suppressed. Both are case-insensitive and optional.
+            resolved | suppressed. active_only: open, acknowledged or escalated. Time filters
+            (period/on or start_iso/end_iso) apply to when the alert was created.
             """
-            return call(self.list_alerts, property_id, priority, status, limit)
+            return call(
+                self.list_alerts,
+                property_id,
+                priority,
+                status,
+                limit,
+                zone_id,
+                active_only,
+                period,
+                on,
+                start_iso,
+                end_iso,
+            )
+
+        @tool
+        def get_alert_details(property_id: str, alert_id: str) -> str:
+            """One alert with its full history (created, merged sightings, upgrades,
+            acknowledgements, escalations, resolution) and notification delivery counts."""
+            return call(self.alert_details, property_id, alert_id)
 
         @tool
         def list_patrol_missions(
@@ -332,6 +576,49 @@ class SurveillanceToolkit:
             status: planned | approved | active | paused | interrupted | completed | aborted.
             """
             return call(self.patrol_missions, property_id, status, limit)
+
+        @tool
+        def generate_property_report(
+            property_id: str,
+            period: str | None = None,
+            on: str | None = None,
+            start_iso: str | None = None,
+            end_iso: str | None = None,
+        ) -> str:
+            """Complete report for a period, computed exactly from stored records: activity
+            by label, zone, class and type; notable (non-NORMAL) events with evidence;
+            alerts by priority and status; patrols and interruptions; current drone state;
+            evidence IDs; data notes. Present it; do not recompute it."""
+            return call(self.property_report, property_id, period, on, start_iso, end_iso)
+
+        @tool
+        def compare_periods(
+            property_id: str,
+            period: str | None = None,
+            on: str | None = None,
+            start_iso: str | None = None,
+            end_iso: str | None = None,
+            compare_period: str | None = None,
+            compare_on: str | None = None,
+            compare_start_iso: str | None = None,
+            compare_end_iso: str | None = None,
+        ) -> str:
+            """Exact differences between a period and an earlier one (events, labels, zones,
+            object classes, alerts by priority). Without compare_* arguments the earlier
+            period is the one immediately before (yesterday for today, last week for
+            this_week). Percentages are null when the earlier count is zero."""
+            return call(
+                self.period_comparison,
+                property_id,
+                period,
+                on,
+                start_iso,
+                end_iso,
+                compare_period,
+                compare_on,
+                compare_start_iso,
+                compare_end_iso,
+            )
 
         @tool
         def propose_patrol_plan(
@@ -350,17 +637,24 @@ class SurveillanceToolkit:
 
         @tool
         def request_human_approval(action_summary: str, property_id: str, reason: str) -> str:
-            """Request human-in-the-loop approval before a consequential operational action."""
+            """Ask a human to approve a consequential action. Approval records consent only;
+            the action itself is still performed by a person in the dashboard."""
             return call(self.approval_request, action_summary, property_id, reason)
 
         tools = [
             list_authorized_properties,
+            resolve_time_range,
             list_properties_and_zones,
             get_latest_drone_telemetry,
+            get_mission_flight_summary,
             query_activity_events,
+            summarize_activity,
             semantic_search_activities,
             list_alerts,
+            get_alert_details,
             list_patrol_missions,
+            generate_property_report,
+            compare_periods,
             propose_patrol_plan,
             request_human_approval,
         ]
@@ -372,6 +666,39 @@ class SurveillanceToolkit:
         pid = parse_uuid(property_id, "property_id")
         authorize_property_access(self.actor, pid)
         return pid
+
+    def _resolver(self, pid: UUID) -> TimeRangeResolver:
+        return resolver_for(self.props, pid)
+
+    def _bounds(
+        self,
+        pid: UUID,
+        period: str | None,
+        on: str | None,
+        start_iso: str | None,
+        end_iso: str | None,
+    ) -> tuple[datetime | None, datetime | None, TimeRange | None]:
+        """Optional bounds: a named period, or open/closed explicit times."""
+        if period or on:
+            rng = self._require_range(pid, period, on, start_iso, end_iso)
+            return rng.start, rng.end, rng
+        if start_iso and end_iso:
+            rng = self._require_range(pid, None, None, start_iso, end_iso)
+            return rng.start, rng.end, rng
+        resolver = self._resolver(pid)
+        start = resolver.boundary(start_iso, is_end=False) if start_iso else None
+        end = resolver.boundary(end_iso, is_end=True) if end_iso else None
+        return start, end, None
+
+    def _require_range(
+        self,
+        pid: UUID,
+        period: str | None,
+        on: str | None,
+        start_iso: str | None,
+        end_iso: str | None,
+    ) -> TimeRange:
+        return range_for(self._resolver(pid), self.clock(), period, on, start_iso, end_iso)
 
     def _cap(self, requested: int) -> int:
         return max(1, min(int(requested), self.max_results))

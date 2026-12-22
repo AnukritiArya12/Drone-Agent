@@ -10,6 +10,7 @@ Model and simplifications (documented so nobody mistakes this for flight physics
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -31,8 +32,12 @@ class SimulatedDroneAdapter(DroneAdapter):
         drain_multiplier: float = 1.0,
         charge_full_sec: float = 3600.0,
         scheduled_faults: dict[float, dict[str, Any]] | None = None,
+        realtime_speedup: float | None = None,
     ) -> None:
+        """``realtime_speedup``: if set, ``wait()`` also sleeps ``seconds / speedup`` of real
+        time so a live dashboard can watch the flight. Tests leave it unset (instant)."""
         self.drone = drone
+        self.realtime_speedup = realtime_speedup
         self.clock = start_time or datetime.now(UTC)
         self.battery_pct = battery_pct
         self.drain_multiplier = drain_multiplier
@@ -129,6 +134,8 @@ class SimulatedDroneAdapter(DroneAdapter):
             self._moving = False
 
     def wait(self, seconds: float) -> None:
+        if self.realtime_speedup:
+            time.sleep(seconds / self.realtime_speedup)
         self.clock += timedelta(seconds=seconds)
         if self._phase == FlightPhase.DOCKED:
             self.battery_pct = min(100.0, self.battery_pct + 100.0 * seconds / self.charge_full_sec)
@@ -146,6 +153,15 @@ class SimulatedDroneAdapter(DroneAdapter):
             self.land()  # flight controller forced landing on a depleted battery
             return
         self._advance(seconds)
+
+    def catch_up_to(self, now: datetime) -> None:
+        """While docked, advance simulated time to ``now`` so the battery keeps charging."""
+        if self._phase == FlightPhase.DOCKED and now > self.clock:
+            speedup, self.realtime_speedup = self.realtime_speedup, None
+            try:
+                self.wait((now - self.clock).total_seconds())
+            finally:
+                self.realtime_speedup = speedup
 
     # ------------------------------------------------------------------ fault injection
 

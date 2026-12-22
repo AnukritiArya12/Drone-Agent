@@ -31,6 +31,21 @@ def point_in_polygon(x: float, y: float, ring: Sequence[Point]) -> bool:
     return inside
 
 
+def segment_leaves_polygon(a: Point, b: Point, ring: Sequence[Point]) -> bool:
+    """True if the straight line between two inside points crosses out of the ring.
+
+    Needed for concave rings, where both ends can be inside while the path between is not.
+    """
+
+    def side(p: Point, q: Point, r: Point) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    for c, d in zip(ring, [*ring[1:], ring[0]], strict=True):
+        if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+            return True
+    return not point_in_polygon((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, ring)
+
+
 def open_ring(ring: Sequence[Point]) -> list[Point]:
     """Return the ring without the duplicated closing vertex (GeoJSON rings are closed)."""
     pts = [(float(p[0]), float(p[1])) for p in ring]

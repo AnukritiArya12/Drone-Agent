@@ -107,8 +107,8 @@ class TelemetrySample(BaseModel):
     time: datetime = Field(default_factory=lambda: datetime.now(UTC))
     drone_id: UUID
     mission_id: UUID | None = None
-    lat: float
-    lon: float
+    lat: float = Field(ge=-90, le=90)  # bounds also reject NaN from a faulty receiver
+    lon: float = Field(ge=-180, le=180)
     altitude_m: float = Field(ge=0.0)
     speed_mps: float = Field(ge=0.0)
     heading_deg: float = Field(ge=0.0, lt=360.0)

@@ -52,7 +52,9 @@ class AlertPolicy:
 
     # Deterministic drone safety actions -> priority.
     drone_action_priority: Mapping[str, AlertPriority] = field(
-        default_factory=lambda: _frozen({"land_immediately": H, "return_to_home": M})
+        default_factory=lambda: _frozen(
+            {"land_immediately": H, "recovery_needed": H, "return_to_home": M}
+        )
     )
 
     recommended_actions: Mapping[AlertPriority, str] = field(

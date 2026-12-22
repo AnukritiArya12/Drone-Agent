@@ -75,12 +75,13 @@ class Settings(BaseSettings):
     api_cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:8501"])
     dashboard_base_url: str = Field(default="http://localhost:8501")
     # Simulated drones fly this many times faster than real time when run from the API.
-    simulator_speedup: float = Field(default=10.0, gt=0)
+    # Real-time playback factor for simulated flights in the API; None = instant.
+    simulator_speedup: float | None = Field(default=10.0, gt=0)
 
     # LLM & Observability (Phase 5+)
     llm_provider: str = Field(default="gemini")
     google_api_key: str = Field(default="")
-    gemini_model: str = Field(default="gemini-2.5-flash")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite")
     langchain_tracing_v2: bool = Field(default=False)
     langchain_api_key: str = Field(default="")
     langchain_project: str = Field(default="drone-surveillance-agent")

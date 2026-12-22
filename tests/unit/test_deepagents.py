@@ -141,7 +141,7 @@ def test_tools_enforce_property_isolation_and_return_errors() -> None:
             {"property_id": str(mine.id), "start_iso": "yesterday"}
         )
     )
-    assert "Invalid ISO-8601" in bad_date["error"]
+    assert "use the period argument" in bad_date["error"]
 
     # Enum values are case-insensitive.
     ok = json.loads(
